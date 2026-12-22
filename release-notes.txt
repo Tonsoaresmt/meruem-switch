@@ -1,6 +1,5 @@
-HQs: catalogo corrigido. Leitor: tente a mesma pagina novamente.
+Continuar lendo: remova itens sem perder progresso nem downloads.
 
-- A abertura aleatoria nao cai mais na ultima pagina curta, que podia aparentar ter so uma HQ no catalogo.
-- O rodape da biblioteca indica a pagina atual e o total. A navegacao manual e a busca continuam disponiveis.
-- Em falhas do servidor, o leitor mostra "Servidor indisponivel". Toque em "Tentar novamente" ou aperte A para recarregar a mesma pagina sem sair do capitulo.
-- Ao falhar o download de um livro, voce pode repetir a tentativa sem selecionar o livro novamente.
+- Toque em Remover na linha ou selecione o item e aperte - no controle.
+- O item sai apenas de Continuar lendo. A pagina salva e os arquivos baixados ficam no SD.
+- Quando voce voltar a ler e uma pagina abrir, o item reaparece na lista.

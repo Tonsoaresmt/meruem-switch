@@ -639,6 +639,7 @@ static Btn btn_offline(void) { Btn b = { LW() - 432, 8, 146, TB - 14, "Offline" 
 static Btn btn_downloads(void) { Btn b = { LW() - 286, 8, 146, TB - 14, "Baixados" }; return b; }
 static Btn btn_local_top(void) { Btn b = { LW() - 440, 8, 146, TB - 14, "Local" }; return b; }
 static Btn btn_delete_offline(void) { Btn b = { LW() - 286, 8, 146, TB - 14, "Apagar" }; return b; }
+static Btn btn_hide_continue(int y) { Btn b = { LW() - 170, y + 14, 136, 46, "Remover" }; return b; }
 static Btn btn_delete_all(void) { Btn b = { 12, LH() - 50, 150, 40, "Apagar tudo" }; return b; }
 
 static int is_catalog_screen(void) {
@@ -2615,6 +2616,7 @@ static int page_cache_apply_current(void) {
     if (pageTex != e->tex || pageTexPage != curPage) {
         pageTex = e->tex;
         pageTexPage = curPage;
+        store_continue_restore(curBookId);
         if (reader_pending_view_reset) {
             reader_pending_view_reset = 0;
             reader_reset_view();
@@ -4467,7 +4469,7 @@ static void enter_reader_from_record(const char *bookId) {
 }
 
 static void load_continue(void) {
-    contN = store_recent(contIds, 60);
+    contN = store_continue_recent(contIds, 60);
     {
         int out = 0;
         for (int i = 0; i < contN; i++) {
@@ -4499,6 +4501,28 @@ static void load_continue(void) {
     if (contSel >= contN) contSel = contN > 0 ? contN - 1 : 0;
     if (contSel < 0) contSel = 0;
     contScroll = 0;
+}
+
+static void continue_hide_selected(int index) {
+    if (index < 0 || index >= contN) return;
+    char title[256], chapter[64], label[330];
+    const char *id = contIds[index];
+    if (!store_entry(id, NULL, 0, title, sizeof(title), chapter, sizeof(chapter),
+                     NULL, 0, NULL, 0, NULL, NULL)) return;
+    snprintf(label, sizeof(label), "%s%s%s", chapter, chapter[0] && title[0] ? "  " : "", title);
+    if (!apps_prompt("Remover de Continuar lendo?", label, "Progresso e downloads ficam salvos.", "Remover da lista")) return;
+    if (!store_continue_hide(id)) {
+        message_screen("Nao consegui remover da lista.", "Confira o SD. Seu progresso foi mantido.");
+        return;
+    }
+    int previousScroll = contScroll;
+    contSel = index;
+    load_continue();
+    int vis = visible_rows();
+    int maxScroll = contN > vis ? contN - vis : 0;
+    contScroll = previousScroll < maxScroll ? previousScroll : maxScroll;
+    if (contSel < contScroll) contScroll = contSel;
+    if (contSel >= contScroll + vis) contScroll = contSel - vis + 1;
 }
 
 static void format_bytes(unsigned long long bytes, char *out, size_t cap) {
@@ -5077,7 +5101,10 @@ static int doc_render_current_page(void) {
         reader_pending_view_reset = 0;
         reader_reset_view();
     }
-    if (ok) reader_start_next_prompt();
+    if (ok) {
+        store_continue_restore(curBookId);
+        reader_start_next_prompt();
+    }
     return ok;
 }
 
@@ -5580,8 +5607,8 @@ static void render_continue(void) {
     if (showDownloads) btn_draw(downloads);
     int vis = visible_rows();
     if (contN == 0) {
-        draw_empty_state(g_offline_mode ? "Nada salvo offline" : "Nada por aqui ainda",
-                         g_offline_mode ? "Baixe capitulos antes de sair da internet." : "Abra a Biblioteca e escolha um capitulo.");
+        draw_empty_state("Nada em Continuar lendo",
+                         g_offline_mode ? "Abra um item em Baixados ou Local." : "Abra um item na Biblioteca, em Baixados ou em Local.");
     }
     for (int i = 0; i < vis; i++) {
         int idx = contScroll + i;
@@ -5607,14 +5634,14 @@ static void render_continue(void) {
         SDL_Texture *cover = cover_texture_for_key(contIds[idx], cv);
         if (cover) draw_cover_texture(cover, 22, y + 7, 42, 60);
         else       draw_cover_placeholder(22, y + 7, 42, 60, st[0] ? st : "?");
-        text_draw_fit(gRen, row, 78, y + 9, LW() - 100, idx == contSel ? COL_SEL : COL_TEXT, 0);
-        text_draw_fit(gRen, meta, 78, y + 38, LW() - 100, COL_SOFT, 0);
+        Btn hide = btn_hide_continue(y);
+        int textWidth = hide.x - 90;
+        text_draw_fit(gRen, row, 78, y + 9, textWidth, idx == contSel ? COL_SEL : COL_TEXT, 0);
+        text_draw_fit(gRen, meta, 78, y + 38, textWidth, COL_SOFT, 0);
+        btn_draw(hide);
     }
     draw_scrollbar(contScroll, contN, vis);
-    if (showDownloads && showLocal) draw_footer("A/toque: continuar    X: Baixados    Y: Local    B: acervo");
-    else if (showDownloads) draw_footer("A/toque: continuar    X: Baixados    B: acervo");
-    else if (showLocal) draw_footer("A/toque: continuar    Y: Local    B: acervo");
-    else draw_footer("A/toque: continuar    B: acervo");
+    draw_footer(contN > 0 ? "A: ler    -: remover da lista    B: voltar" : "B: voltar");
 }
 
 static void render_offline_manager(void) {
@@ -6072,8 +6099,12 @@ static void handle_tap(int lx, int ly) {
         if (area_user_visible(AREA_DOWNLOADED) && btn_hit(btn_downloads(), lx, ly)) { areaIdx = AREA_DOWNLOADED; save_current_area(); g_offline_back = SC_CONTINUE; load_offline_manager(); screen = SC_OFFLINE; return; }
         if (area_user_visible(AREA_LOCAL) && btn_hit(btn_local_top(), lx, ly)) { areaIdx = AREA_LOCAL; save_current_area(); g_local_back = SC_CONTINUE; load_local_browser(local_start_path()); screen = SC_LOCAL; return; }
         if (ly >= LIST_Y && ly < LIST_Y + visible_rows() * ROW_H) {
-            int idx = contScroll + (ly - LIST_Y) / ROW_H;
-            if (idx >= 0 && idx < contN) { contSel = idx; enter_reader_from_record(contIds[idx]); }
+            int row = (ly - LIST_Y) / ROW_H;
+            int idx = contScroll + row;
+            if (idx >= 0 && idx < contN) {
+                if (btn_hit(btn_hide_continue(LIST_Y + row * ROW_H), lx, ly)) continue_hide_selected(idx);
+                else { contSel = idx; enter_reader_from_record(contIds[idx]); }
+            }
         }
     } else if (screen == SC_OFFLINE) {
         if (btn_hit(btn_back(), lx, ly)) { if (g_offline_back == SC_CONTINUE) load_continue(); screen = g_offline_back; return; }
@@ -6571,6 +6602,7 @@ int main(int argc, char **argv) {
                             if (b == JOY_UP && contSel > 0) contSel--;
                             else if (b == JOY_DOWN && contSel < contN - 1) contSel++;
                             else if (b == JOY_A && contN > 0) enter_reader_from_record(contIds[contSel]);
+                            else if (b == JOY_MINUS) continue_hide_selected(contSel);
                             else if (b == JOY_X && area_user_visible(AREA_DOWNLOADED)) { areaIdx = AREA_DOWNLOADED; save_current_area(); g_offline_back = SC_CONTINUE; load_offline_manager(); screen = SC_OFFLINE; }
                             else if (b == JOY_Y && area_user_visible(AREA_LOCAL)) { areaIdx = AREA_LOCAL; save_current_area(); g_local_back = SC_CONTINUE; load_local_browser(local_start_path()); screen = SC_LOCAL; }
                             else if (b == JOY_B) switch_area_to(areaIdx);

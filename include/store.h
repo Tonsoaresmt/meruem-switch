@@ -60,6 +60,11 @@ void store_record(const char *bookId, int page, const char *seriesId,
 // Retorna a quantidade.
 int  store_recent(char ids[][96], int max);
 
+// Oculta apenas da lista Continuar lendo; o historico e os downloads ficam.
+int  store_continue_hide(const char *bookId);
+void store_continue_restore(const char *bookId);
+int  store_continue_recent(char ids[][96], int max);
+
 // le os campos salvos de um capitulo. Retorna 1 se existe.
 int  store_entry(const char *bookId,
                  char *seriesId, size_t sidCap,

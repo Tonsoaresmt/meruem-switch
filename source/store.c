@@ -4,12 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
 #include "cJSON.h"
 
-#define DIR_BASE "sdmc:/switch"
-#define DIR_APP  "sdmc:/switch/Meruem"
+#ifndef STORE_SD_ROOT
+#define STORE_SD_ROOT "sdmc:"
+#endif
+#define DIR_BASE STORE_SD_ROOT "/switch"
+#define DIR_APP  DIR_BASE "/Meruem"
 #define TOKEN_F  DIR_APP "/token.txt"
 #define SERVER_F DIR_APP "/server.txt"
 #define USER_F   DIR_APP "/user.txt"
@@ -22,10 +26,13 @@
 #define PROG_F   DIR_APP "/progress.json"
 #define OFFSER_F DIR_APP "/offline_series.json"
 #define FITM_F   DIR_APP "/fit_modes.json"
+#define CONTINUE_DIR DIR_APP "/continue_hidden"
+#define CONTINUE_MARKER_CAP (sizeof(CONTINUE_DIR) + 2 * 95 + 1)
 
 static cJSON *g_prog = NULL;
 static cJSON *g_offser = NULL;   // { seriesId: estado offline 0/1/2 }
 static cJSON *g_fitm = NULL;     // { seriesId: modo de ajuste 0=Auto 1=Conter 2=Largura }
+static char g_continue_restored[96];
 
 void store_init(void) {
     mkdir(DIR_BASE, 0777);
@@ -426,7 +433,42 @@ static int recent_cmp(const void *a, const void *b) {
     return (tb > ta) - (tb < ta);  // decrescente
 }
 
-int store_recent(char ids[][96], int max) {
+static int continue_marker(const char *bookId, char path[CONTINUE_MARKER_CAP]) {
+    static const char hex[] = "0123456789abcdef";
+    if (!bookId || !bookId[0]) return 0;
+    size_t len = strlen(bookId);
+    if (len > 95) return 0;
+    memcpy(path, CONTINUE_DIR "/", sizeof(CONTINUE_DIR));
+    char *name = path + sizeof(CONTINUE_DIR);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)bookId[i];
+        name[i * 2] = hex[c >> 4];
+        name[i * 2 + 1] = hex[c & 15];
+    }
+    name[len * 2] = '\0';
+    return 1;
+}
+
+int store_continue_hide(const char *bookId) {
+    char marker[CONTINUE_MARKER_CAP];
+    if (!continue_marker(bookId, marker) ||
+        !cJSON_GetObjectItemCaseSensitive(g_prog, bookId)) return 0;
+    mkdir(CONTINUE_DIR, 0777);
+    FILE *f = fopen(marker, "ab");
+    if (!f) return 0;
+    g_continue_restored[0] = '\0';
+    return fclose(f) == 0;
+}
+
+void store_continue_restore(const char *bookId) {
+    char marker[CONTINUE_MARKER_CAP];
+    if (continue_marker(bookId, marker) && strcmp(bookId, g_continue_restored) != 0 &&
+        (remove(marker) == 0 || errno == ENOENT)) {
+        snprintf(g_continue_restored, sizeof(g_continue_restored), "%s", bookId);
+    }
+}
+
+static int recent_ids(char ids[][96], int max, int visibleOnly) {
     if (!g_prog || max <= 0) return 0;
     int cnt = cJSON_GetArraySize(g_prog);
     if (cnt <= 0) return 0;
@@ -446,9 +488,23 @@ int store_recent(char ids[][96], int max) {
     }
     qsort(arr, k, sizeof(RecentEnt), recent_cmp);
     int out = 0;
-    for (int i = 0; i < k && out < max; i++) { snprintf(ids[out], 96, "%s", arr[i].id); out++; }
+    struct stat st;
+    int checkHidden = visibleOnly && stat(CONTINUE_DIR, &st) == 0 && S_ISDIR(st.st_mode);
+    for (int i = 0; i < k && out < max; i++) {
+        char marker[CONTINUE_MARKER_CAP];
+        if (checkHidden && continue_marker(arr[i].id, marker) && stat(marker, &st) == 0) continue;
+        snprintf(ids[out++], 96, "%s", arr[i].id);
+    }
     free(arr);
     return out;
+}
+
+int store_recent(char ids[][96], int max) {
+    return recent_ids(ids, max, 0);
+}
+
+int store_continue_recent(char ids[][96], int max) {
+    return recent_ids(ids, max, 1);
 }
 
 int store_entry(const char *bookId,

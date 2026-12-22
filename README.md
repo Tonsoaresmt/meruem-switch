@@ -77,6 +77,8 @@ caso de duvida, consulte a tela de planos dentro do Meruem.
 - Login com conta Meruem.
 - Favoritos e prateleira sincronizados.
 - Continuar lendo.
+- Em Continuar lendo, use Remover na linha ou `-` no controle. O progresso
+  e os downloads ficam no SD; o item volta quando uma pagina abrir de novo.
 - Area Baixados para capitulos do Meruem salvos no SD.
 - Area Local para CBZ e pastas de imagens do proprio usuario no SD.
 - Area Livros para baixar e ler PDF/EPUB do Meruem no SD do Switch.

@@ -3,6 +3,11 @@
 Versoes publicadas do Meruem Switch. Todas as releases (com o `Meruem.nro`)
 ficam em: <https://github.com/Tonsoaresmt/meruem-switch/releases>
 
+## v0.19.5
+- Em Continuar lendo, toque em Remover ou selecione o item e aperte `-`.
+- A remocao afeta so a lista. O progresso e os downloads continuam salvos.
+- O item reaparece quando uma pagina dele abrir novamente.
+
 ## v0.19.4
 - A abertura aleatoria do catalogo evita a ultima pagina curta, que podia
   dar a impressao de que a area de HQ tinha apenas uma obra.
