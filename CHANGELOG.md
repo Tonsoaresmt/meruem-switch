@@ -3,6 +3,15 @@
 Versoes publicadas do Meruem Switch. Todas as releases (com o `Meruem.nro`)
 ficam em: <https://github.com/Tonsoaresmt/meruem-switch/releases>
 
+## v0.19.4
+- A abertura aleatoria do catalogo evita a ultima pagina curta, que podia
+  dar a impressao de que a area de HQ tinha apenas uma obra.
+- A biblioteca mostra o numero da pagina; busca e paginacao manual continuam.
+- Erros de servidor no leitor mostram "Servidor indisponivel", com "Tentar
+  novamente" por toque ou A, sem sair do capitulo.
+- O download de livros pode ser repetido sem precisar selecionar o livro
+  de novo. Falhas de conexao, acesso e gravacao no SD tem avisos distintos.
+
 ## v0.19.3
 - Fluxo do Nplay revisado: confirmacao por toque apenas nos botoes, com
   Voltar/B/+ disponiveis tambem nos avisos de erro e sucesso.

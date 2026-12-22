@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <curl/curl.h>
 #include <SDL.h>
 #include <SDL_image.h>
 #include <mupdf/fitz.h>
@@ -42,6 +43,7 @@
 #define ROW_H     74
 #define FOOTER_H  58
 #define PAGE_SIZE 40
+#define DISCOVERY_MIN_SERIES 8
 #define TAP_THRESH 24      // movimento (px logicos) abaixo disso = toque, acima = arrasto
 #define COVER_CACHE_MAX 48
 #define PAGE_CACHE_MAX 5
@@ -86,6 +88,11 @@
 typedef enum { SC_SERIES, SC_FAVORITES, SC_SETTINGS, SC_AREA_SETTINGS, SC_CONTINUE, SC_OFFLINE, SC_LOCAL, SC_LOCAL_PICKER, SC_CHAPTERS, SC_READER } Screen;
 typedef enum { AREA_MANGA, AREA_COMICS, AREA_BOOKS, AREA_DOWNLOADED, AREA_LOCAL, AREA_COUNT } AreaType;
 typedef enum { READER_SRC_REMOTE, READER_SRC_OFFLINE, READER_SRC_LOCAL, READER_SRC_CBZ, READER_SRC_DOC } ReaderSource;
+typedef enum {
+    PAGE_OK, PAGE_ERROR_LOCAL, PAGE_ERROR_SAVED_IMAGE, PAGE_ERROR_IMAGE,
+    PAGE_ERROR_CONNECTION, PAGE_ERROR_SERVER, PAGE_ERROR_ACCESS, PAGE_ERROR_MISSING,
+    PAGE_ERROR_LIMIT, PAGE_ERROR_STORAGE, PAGE_ERROR_OTHER
+} PageError;
 
 static SDL_Renderer *gRen = NULL;
 static SDL_Texture  *gCanvas = NULL;
@@ -267,13 +274,15 @@ typedef struct {
     int page;
     int source;
     int offlineMode;
+    int skipOffline;
+    int fromOffline;
+    int retrying;
     SDL_Texture *tex;
     SDL_Thread *thread;
     unsigned char *data;
     size_t len;
-    volatile int ready;
-    volatile int loading;
-    int failed;
+    SDL_atomic_t ready;
+    PageError failed;
     Uint32 lastUsed;
 } PageCacheEntry;
 
@@ -620,6 +629,7 @@ static Btn btn_download_all(void) {
 }
 static Btn btn_next_open(void) { Btn b = { LW()/2 - 210, LH()/2 + 44, 190, 46, "Abrir agora" }; return b; }
 static Btn btn_next_cancel(void) { Btn b = { LW()/2 + 20, LH()/2 + 44, 170, 46, "Cancelar" }; return b; }
+static Btn btn_page_retry(void) { Btn b = { LW()/2 - 122, LH()/2 + 18, 244, 46, "A: Tentar novamente" }; return b; }
 static Btn btn_switch_account(void) { Btn b = { 22, LH() - FOOTER_H - 72, 160, 50, "Trocar conta" }; return b; }
 static Btn btn_qr_login(void) { Btn b = { 190, LH() - FOOTER_H - 72, 150, 50, "QR login" }; return b; }
 static Btn btn_other_apps(void) { Btn b = { 170, 8, 250, TB - 14, "Outros apps" }; return b; }
@@ -763,21 +773,9 @@ static void apply_login_user_area_access(cJSON *user) {
     }
 }
 
-static int catalog_random_page(int totalPages) {
-    if (totalPages <= 1) return 0;
-    int r = rand();
-    if (r < 0) r = -r;
-    return r % totalPages;
-}
-
-static int catalog_random_page_away(int totalPages, int avoidPage) {
-    if (totalPages <= 1) return 0;
-    if (avoidPage < 0 || avoidPage >= totalPages) return catalog_random_page(totalPages);
-    int r = rand();
-    if (r < 0) r = -r;
-    int page = r % (totalPages - 1);
-    if (page >= avoidPage) page++;
-    return page;
+static int catalog_discovery_page(int totalPages) {
+    // Page 0 is the fallback; the tail can have just one result.
+    return totalPages > 2 ? 1 + rand() % (totalPages - 2) : 0;
 }
 
 static const char *catalog_search_guide(void) {
@@ -2445,6 +2443,16 @@ static void page_cache_reset_entry(PageCacheEntry *e) {
     memset(e, 0, sizeof(*e));
 }
 
+static PageError page_http_error(long code) {
+    if (code >= 500 && code < 600) return PAGE_ERROR_SERVER;
+    if (code == -(long)CURLE_WRITE_ERROR) return PAGE_ERROR_OTHER;
+    if (code <= 0) return PAGE_ERROR_CONNECTION;
+    if (code == 401 || code == 403) return PAGE_ERROR_ACCESS;
+    if (code == 404 || code == 410) return PAGE_ERROR_MISSING;
+    if (code == 429) return PAGE_ERROR_LIMIT;
+    return code == 200 ? PAGE_ERROR_IMAGE : PAGE_ERROR_OTHER;
+}
+
 static int page_download_thread(void *arg) {
     PageCacheEntry *entry = (PageCacheEntry *)arg;
     char local[320];
@@ -2456,11 +2464,9 @@ static int page_download_thread(void *arg) {
             entry->data = data;
             entry->len = len;
         } else {
-            entry->failed = 1;
+            entry->failed = PAGE_ERROR_LOCAL;
         }
-        entry->loading = 0;
-        entry->ready = 1;
-        return 0;
+        goto completed;
     }
 
     if (entry->source == READER_SRC_CBZ) {
@@ -2475,27 +2481,22 @@ static int page_download_thread(void *arg) {
             entry->data = data;
             entry->len = len;
         } else {
-            entry->failed = 1;
+            entry->failed = PAGE_ERROR_LOCAL;
         }
-        entry->loading = 0;
-        entry->ready = 1;
-        return 0;
+        goto completed;
     }
 
-    if (entry->bookId[0] && !is_local_id(entry->bookId)) {
+    if (!entry->skipOffline && entry->bookId[0] && !is_local_id(entry->bookId)) {
         offline_page_path(entry->bookId, entry->page, local, sizeof(local));
         if (read_file_bytes(local, &data, &len)) {
             entry->data = data;
             entry->len = len;
-            entry->loading = 0;
-            entry->ready = 1;
-            return 0;
+            entry->fromOffline = 1;
+            goto completed;
         }
         if (entry->offlineMode || entry->source == READER_SRC_OFFLINE) {
-            entry->failed = 1;
-            entry->loading = 0;
-            entry->ready = 1;
-            return 0;
+            entry->failed = PAGE_ERROR_LOCAL;
+            goto completed;
         }
     }
 
@@ -2510,15 +2511,15 @@ static int page_download_thread(void *arg) {
             buf.data = NULL;
             buf.len = 0;
         } else {
-            entry->failed = 1;
+            entry->failed = page_http_error(code);
         }
         membuf_free(&buf);
     } else {
-        entry->failed = 1;
+        entry->failed = PAGE_ERROR_OTHER;
     }
 
-    entry->loading = 0;
-    entry->ready = 1;
+completed:
+    SDL_AtomicSet(&entry->ready, 1);
     return 0;
 }
 
@@ -2534,7 +2535,7 @@ static PageCacheEntry *page_cache_slot_for(const char *bookId, const char *baseU
             empty = e;
             break;
         }
-        if (!e->loading && !e->thread && e->lastUsed < oldest) {
+        if (!e->thread && e->lastUsed < oldest) {
             if (page_cache_matches(e, curBookId, pageBase, curPage)) continue;
             oldest = e->lastUsed;
             victim = e;
@@ -2552,7 +2553,7 @@ static void page_cache_request(int page) {
     if (g_reader_source == READER_SRC_DOC) return;
     if (page < 1 || page > pageCount || !curBookId[0] || !pageBase[0]) return;
     PageCacheEntry *e = page_cache_slot_for(curBookId, pageBase, page);
-    if (!e || e->loading || e->tex || e->failed) {
+    if (!e || e->thread || e->tex || e->failed) {
         if (e) e->lastUsed = SDL_GetTicks();
         return;
     }
@@ -2579,32 +2580,29 @@ static void page_cache_request(int page) {
     e->page = page;
     e->source = g_reader_source;
     e->offlineMode = g_offline_mode || g_reader_source == READER_SRC_OFFLINE;
-    e->loading = 1;
-    e->ready = 0;
-    e->failed = 0;
+    e->fromOffline = 0;
+    SDL_AtomicSet(&e->ready, 0);
     e->lastUsed = SDL_GetTicks();
     e->thread = SDL_CreateThread(page_download_thread, "page", e);
-    if (!e->thread) {
-        e->loading = 0;
-        e->failed = 1;
-    }
+    if (!e->thread) e->failed = PAGE_ERROR_OTHER;
 }
 
 static void page_cache_pump(void) {
     for (int i = 0; i < PAGE_CACHE_MAX; i++) {
         PageCacheEntry *e = &g_page_cache[i];
-        if (!e->ready) continue;
+        if (!e->thread || !SDL_AtomicGet(&e->ready)) continue;
         if (e->thread) {
             SDL_WaitThread(e->thread, NULL);
             e->thread = NULL;
         }
-        e->ready = 0;
+        SDL_AtomicSet(&e->ready, 0);
+        e->retrying = 0;
         if (e->data && e->len > 0) {
             e->tex = texture_from_mem(e->data, e->len);
             free(e->data);
             e->data = NULL;
             e->len = 0;
-            if (!e->tex) e->failed = 1;
+            if (!e->tex) e->failed = e->fromOffline ? PAGE_ERROR_SAVED_IMAGE : PAGE_ERROR_IMAGE;
         }
     }
 }
@@ -2629,13 +2627,58 @@ static int page_cache_apply_current(void) {
 static int page_cache_current_failed(void) {
     if (g_reader_source == READER_SRC_DOC) return g_doc_failed_page;
     PageCacheEntry *e = page_cache_current();
-    return e && e->failed && !e->loading && !e->tex;
+    return e && !e->thread && e->failed && !e->tex;
 }
 
 static int page_cache_current_loading(void) {
     if (g_reader_source == READER_SRC_DOC) return 0;
     PageCacheEntry *e = page_cache_current();
-    return e && (e->loading || e->ready);
+    return e && e->thread;
+}
+
+static int reader_can_retry_page(void) {
+    return g_reader_source == READER_SRC_REMOTE && !g_offline_mode &&
+           (!pageTex || pageTexPage != curPage) && page_cache_current_failed();
+}
+
+static int reader_retry_page(void) {
+    if (g_reader_source == READER_SRC_REMOTE) {
+        PageCacheEntry *active = page_cache_current();
+        if (active && active->thread && active->retrying) return 1;
+    }
+    if (!reader_can_retry_page()) return 0;
+    PageCacheEntry *e = page_cache_current();
+    if (e->failed == PAGE_ERROR_SAVED_IMAGE) e->skipOffline = 1;
+    e->failed = PAGE_OK;
+    page_cache_request(curPage);
+    e->retrying = e->thread != NULL;
+    return 1;
+}
+
+static const char *page_error_title(PageError error) {
+    switch (error) {
+        case PAGE_ERROR_SERVER: return "Servidor indisponivel";
+        case PAGE_ERROR_CONNECTION: return "Sem resposta do servidor";
+        case PAGE_ERROR_ACCESS: return "Acesso a pagina negado";
+        case PAGE_ERROR_MISSING: return "Pagina nao encontrada";
+        case PAGE_ERROR_LIMIT: return "Servidor ocupado";
+        case PAGE_ERROR_STORAGE: return "Nao consegui salvar os dados";
+        case PAGE_ERROR_IMAGE: return "Imagem invalida";
+        case PAGE_ERROR_SAVED_IMAGE: return "Imagem salva invalida";
+        default: return "Nao consegui carregar a pagina";
+    }
+}
+
+static const char *page_error_hint(PageError error) {
+    switch (error) {
+        case PAGE_ERROR_SERVER: return "O Meruem nao conseguiu enviar esta pagina.";
+        case PAGE_ERROR_CONNECTION: return "Confira a internet e tente novamente.";
+        case PAGE_ERROR_ACCESS: return "Confira sua sessao e acesso em Conta.";
+        case PAGE_ERROR_LIMIT: return "Aguarde um pouco e tente novamente.";
+        case PAGE_ERROR_STORAGE: return "Confira se ha espaco livre no SD.";
+        case PAGE_ERROR_SAVED_IMAGE: return "Tente buscar a pagina online.";
+        default: return "Voce pode tentar de novo ou mudar de pagina.";
+    }
 }
 
 static void page_cache_prefetch_around(void) {
@@ -3033,7 +3076,7 @@ static void offline_download_current_chapter(void) {
     offline_count_invalidate(curBookId);
     {
         PageCacheEntry *e = page_cache_current();
-        if (e && e->failed) page_cache_reset_entry(e);
+        if (e && !e->thread && e->failed) page_cache_reset_entry(e);
         page_cache_request(curPage);
         page_cache_apply_current();
         page_cache_prefetch_around();
@@ -3608,9 +3651,22 @@ static cJSON *fetch_catalog_json_page(int page, int *failed) {
     }
     long code = net_request_timeout(url, "GET", NULL, g_token, &r, NULL, 8L, 20L);
     if (code == 200 && r.data) root = cJSON_Parse(r.data);
-    if (!root && failed) *failed = 1;
+    if (!cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(root, "series"))) {
+        cJSON_Delete(root);
+        root = NULL;
+        if (failed) *failed = 1;
+    }
     membuf_free(&r);
     return root;
+}
+
+static int catalog_series_count(const cJSON *root) {
+    return cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "series"));
+}
+
+static int catalog_discovery_cache_ok(cJSON *root, int page) {
+    int total = json_int(root, "totalPages", 1);
+    return total <= 1 ? page == 0 : page < total - 1 && catalog_series_count(root) >= DISCOVERY_MIN_SERIES;
 }
 
 static void shuffle_catalog_series_if_needed(int shouldShuffle) {
@@ -3637,6 +3693,7 @@ static void catalog_cache_clear_all(void) {
     for (int i = 0; i < AREA_COUNT; i++) {
         if (catCache[i]) { cJSON_Delete(catCache[i]); catCache[i] = NULL; }
         catCacheTime[i] = 0;
+        catalogTotalCache[i] = 0;
     }
     if (g_serCache) { cJSON_Delete(g_serCache); g_serCache = NULL; }
     g_serCacheId[0] = '\0';
@@ -3675,37 +3732,49 @@ static void load_catalog(void) {
     // intuito de descoberta (troca de area / sair da busca), nunca na paginacao
     // (prev/next nao setam catalogRandomizeNext).
     if (catalogRandomizeNext && !g_search[0] && catCache[areaIdx] &&
+        catalog_discovery_cache_ok(catCache[areaIdx], catCachePage[areaIdx]) &&
         (SDL_GetTicks() - catCacheTime[areaIdx]) < CAT_CACHE_TTL_MS) {
         catalogRandomizeNext = 0;
         g_cat = cJSON_Duplicate(catCache[areaIdx], 1);
         catPage = catCachePage[areaIdx];
         catTotal = g_cat ? json_int(g_cat, "totalPages", 1) : 1;
-        catCount = g_cat ? cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(g_cat, "series")) : 0;
+        catCount = catalog_series_count(g_cat);
+        catScroll = 0;
         if (catSel >= catCount) catSel = catCount > 0 ? catCount - 1 : 0;
         if (catSel < 0) catSel = 0;
         return;
     }
     int shouldRandomize = catalogRandomizeNext && !g_search[0] && catPage == 0;
     int knownTotal = shouldRandomize ? catalogTotalCache[areaIdx] : 0;
-    if (shouldRandomize && knownTotal > 1) catPage = catalog_random_page_away(knownTotal, 0);
+    if (shouldRandomize) catPage = catalog_discovery_page(knownTotal);
     if (catalogRandomizeNext) catalogRandomizeNext = 0;
 
     draw_catalog_loading();   // feedback imediato durante o fetch bloqueante
     g_cat = fetch_catalog_json_page(catPage, &catalogLoadFailed);
-    if ((!g_cat || catalogLoadFailed) && !g_search[0] && catPage > 0) {
-        if (g_cat) { cJSON_Delete(g_cat); g_cat = NULL; }
-        catPage = 0;
-        catalogLoadFailed = 0;
-        g_cat = fetch_catalog_json_page(0, &catalogLoadFailed);
+    int requestedPage = catPage;
+    if (!g_search[0] && requestedPage > 0 &&
+        (!g_cat || (shouldRandomize && !catalog_discovery_cache_ok(g_cat, requestedPage)))) {
+        int firstFailed = 0;
+        cJSON *first = fetch_catalog_json_page(0, &firstFailed);
+        if (first && (!g_cat || catalog_series_count(first) >= catalog_series_count(g_cat))) {
+            cJSON_Delete(g_cat);
+            g_cat = first;
+            catPage = 0;
+            catalogLoadFailed = firstFailed;
+        } else {
+            cJSON_Delete(first);
+        }
     }
-    if (shouldRandomize && knownTotal <= 1 && g_cat && !catalogLoadFailed) {
+    if (shouldRandomize && requestedPage == 0 && g_cat && !catalogLoadFailed) {
         int discoveredTotal = json_int(g_cat, "totalPages", 1);
-        if (discoveredTotal > 1) {
-            int randomPage = catalog_random_page_away(discoveredTotal, 0);
+        if (discoveredTotal > 2) {
+            int randomPage = catalog_discovery_page(discoveredTotal);
             if (randomPage > 0) {
                 int randomFailed = 0;
                 cJSON *randomCat = fetch_catalog_json_page(randomPage, &randomFailed);
-                if (randomCat && !randomFailed) {
+                if (randomCat && !randomFailed &&
+                    (catalog_discovery_cache_ok(randomCat, randomPage) ||
+                     catalog_series_count(randomCat) > catalog_series_count(g_cat))) {
                     cJSON_Delete(g_cat);
                     g_cat = randomCat;
                     catPage = randomPage;
@@ -3714,18 +3783,17 @@ static void load_catalog(void) {
                     cJSON_Delete(randomCat);
                 }
             }
-            catalogTotalCache[areaIdx] = discoveredTotal;
         }
     }
     catCount = 0; catTotal = 1; catScroll = 0;
     shuffle_catalog_series_if_needed(shouldRandomize);
     if (g_cat) {
         catTotal = json_int(g_cat, "totalPages", 1);
-        catCount = cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(g_cat, "series"));
-        if (!g_search[0] && catTotal > 1) catalogTotalCache[areaIdx] = catTotal;
+        catCount = catalog_series_count(g_cat);
+        if (!g_search[0]) catalogTotalCache[areaIdx] = catTotal;
     }
     // Guarda no cache da sessao (so navegacao normal) p/ revisita instantanea.
-    if (g_cat && !catalogLoadFailed && !g_search[0]) {
+    if (g_cat && !catalogLoadFailed && !g_search[0] && catalog_discovery_cache_ok(g_cat, catPage)) {
         if (catCache[areaIdx]) cJSON_Delete(catCache[areaIdx]);
         catCache[areaIdx] = cJSON_Duplicate(g_cat, 1);
         catCacheTime[areaIdx] = SDL_GetTicks();
@@ -4160,12 +4228,14 @@ static int enter_doc_reader_from_chapter(cJSON *c, Screen back) {
         } else {
             snprintf(url, sizeof(url), "%s%s", g_server, file);
         }
-        book_progress_modal("Baixando uma vez para ler offline...", ttl[0] ? ttl : curSeriesTitle);
-        long code = net_download_file_timeout(url, g_token, path, NULL, 8L, 240L);
-        if (code != 200) {
+        for (;;) {
+            book_progress_modal("Baixando uma vez para ler offline...", ttl[0] ? ttl : curSeriesTitle);
+            long code = net_download_file_timeout(url, g_token, path, NULL, 8L, 240L);
+            if (code == 200) break;
             remove(path);
-            message_screen("Nao consegui baixar este livro.", "Verifique internet/login e tente abrir de novo.");
-            return 0;
+            PageError error = code == -(long)CURLE_WRITE_ERROR ? PAGE_ERROR_STORAGE : page_http_error(code);
+            if (!apps_prompt("Livros Meruem", page_error_title(error),
+                             page_error_hint(error), "Tentar novamente")) return 0;
         }
         downloadedNow = 1;
     }
@@ -5241,6 +5311,7 @@ static void render_series(void) {
         else if (catalogFavorites) draw_empty_state("Nenhum favorito ainda", "Favorite obras no site Meruem. Depois elas aparecem aqui no Switch.");
         else if (g_search[0] && areaIdx == AREA_BOOKS) draw_empty_state("Nada encontrado em Livros", "Tente menos palavras, outra grafia ou X para limpar a busca.");
         else if (g_search[0]) draw_empty_state("Nada encontrado", "Tente outra busca ou X para limpar e voltar ao acervo.");
+        else if (catTotal > 1) draw_empty_state("Nenhuma obra nesta pagina", "Use < Pag ou Pag > para continuar no acervo.");
         else draw_empty_state("Nada encontrado", "Troque a area ou tente buscar por outro nome.");
     } else if (catViewMode == 0) {
         int cols = grid_cols(), gap = grid_gap();
@@ -5290,7 +5361,12 @@ static void render_series(void) {
         draw_scrollbar(catScroll, catCount, vis);
         draw_more_hint(catScroll, catCount, vis);
     }
-    if (!catalogFavorites) draw_area_hint_line();
+    if (!catalogFavorites) {
+        char line[128];
+        if (catTotal > 1) snprintf(line, sizeof(line), "Area: %s   |   Pagina %d/%d", current_area_label(), catPage + 1, catTotal);
+        else snprintf(line, sizeof(line), "Area atual: %s", current_area_label());
+        text_draw_fit(gRen, line, 18, LH() - FOOTER_H - 26, LW() - 36, COL_HEAD, 0);
+    }
     draw_footer(catalogFavorites ? "B/Biblioteca: voltar    Favoritos sincronizados    X: alternar visual" :
                 (g_search[0] ? "Busca ativa: X ou B limpa a busca    Buscar tenta outro termo" : NULL));
     btn_draw(btn_prev()); btn_draw(btn_area()); btn_draw(btn_search());
@@ -5666,6 +5742,7 @@ static void render_reader(void) {
     int currentVisible = pageTex && pageTexPage == curPage;
     int failed = !currentVisible && page_cache_current_failed();
     int waiting = !currentVisible && !failed;
+    int canRetry = failed && reader_can_retry_page();
     SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
     SDL_RenderClear(gRen);
     if (pageTex) {
@@ -5682,7 +5759,7 @@ static void render_reader(void) {
         int dots = (SDL_GetTicks() / 350) % 4;
         char title[96];
         char line[180];
-        SDL_Rect r = { LW()/2 - 270, LH()/2 - 82, 540, 164 };
+        SDL_Rect r = { LW()/2 - 270, LH()/2 - 82, 540, canRetry ? 188 : 164 };
         if (!pageTex) {
             SDL_SetRenderDrawColor(gRen, 10, 14, 24, 255);
             SDL_Rect bg = { 0, 0, LW(), LH() };
@@ -5696,12 +5773,21 @@ static void render_reader(void) {
             if (g_reader_source == READER_SRC_DOC) {
                 snprintf(title, sizeof(title), "Nao consegui renderizar esta pagina");
                 snprintf(line, sizeof(line), "O arquivo pode estar corrompido ou pesado demais para esta pagina.");
-            } else if (g_reader_source == READER_SRC_LOCAL) {
+            } else if (g_reader_source == READER_SRC_LOCAL || g_reader_source == READER_SRC_CBZ) {
                 snprintf(title, sizeof(title), "Arquivo local invalido");
                 snprintf(line, sizeof(line), "Imagem corrompida, grande demais ou removida do SD.");
+            } else if (canRetry) {
+                PageError error = page_cache_current()->failed;
+                snprintf(title, sizeof(title), "%s", page_error_title(error));
+                snprintf(line, sizeof(line), "%s", page_error_hint(error));
             } else {
-                snprintf(title, sizeof(title), "%s", (g_offline_mode || g_reader_source == READER_SRC_OFFLINE) ? "Pagina nao salva offline" : "Nao consegui carregar a pagina");
-                snprintf(line, sizeof(line), "%s", (g_offline_mode || g_reader_source == READER_SRC_OFFLINE) ? "Baixe este capitulo antes de sair da internet." : "Tente avancar, voltar ou abrir de novo depois.");
+                if (page_cache_current()->failed == PAGE_ERROR_SAVED_IMAGE) {
+                    snprintf(title, sizeof(title), "Imagem salva invalida");
+                    snprintf(line, sizeof(line), "Baixe novamente quando tiver internet.");
+                } else {
+                    snprintf(title, sizeof(title), "Pagina nao salva offline");
+                    snprintf(line, sizeof(line), "Baixe este capitulo antes de sair da internet.");
+                }
             }
         } else {
             snprintf(title, sizeof(title), "Carregando pagina %d/%d%.*s", curPage, pageCount, dots, "...");
@@ -5713,6 +5799,7 @@ static void render_reader(void) {
         }
         text_draw_fit(gRen, title, r.x + 28, r.y + 30, r.w - 56, COL_HEAD, 1);
         text_draw_fit(gRen, line, r.x + 28, r.y + 82, r.w - 56, COL_SOFT, 0);
+        if (canRetry) btn_draw(btn_page_retry());
         if (waiting && pageTex && pageTexPage > 0) {
             char hint[120];
             snprintf(hint, sizeof(hint), "Mantive a pagina %d na tela enquanto isso.", pageTexPage);
@@ -6024,6 +6111,7 @@ static void handle_tap(int lx, int ly) {
             if (idx >= 0 && idx < localN) { localSel = idx; picker_enter_selected(); }
         }
     } else { // SC_READER
+        if (btn_hit(btn_page_retry(), lx, ly) && reader_retry_page()) return;
         if (next_prompt_started && !next_prompt_cancelled && reader_has_next_chapter()) {
             if (btn_hit(btn_next_open(), lx, ly)) { reader_open_next_chapter_now(); return; }
             if (btn_hit(btn_next_cancel(), lx, ly)) { next_prompt_cancelled = 1; next_prompt_started = 0; reader_show_overlay(); return; }
@@ -6567,7 +6655,8 @@ int main(int argc, char **argv) {
                             else if (b == JOY_A) toggle_area_hidden(settingsAreaSel);
                             else if (b == JOY_B) screen = SC_SETTINGS;
                         } else {
-                            if (b == JOY_A && next_prompt_started && !next_prompt_cancelled && reader_has_next_chapter()) reader_open_next_chapter_now();
+                            if (b == JOY_A && reader_retry_page()) { /* Permanece na pagina atual. */ }
+                            else if (b == JOY_A && next_prompt_started && !next_prompt_cancelled && reader_has_next_chapter()) reader_open_next_chapter_now();
                             else if (b == JOY_X && next_prompt_started) { next_prompt_cancelled = 1; next_prompt_started = 0; reader_show_overlay(); }
                             else if (b == JOY_X && g_reader_source == READER_SRC_DOC) doc_toggle_night_mode();
                             else if (b == JOY_X && g_reader_source == READER_SRC_REMOTE) offline_download_current_chapter();

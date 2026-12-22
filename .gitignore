@@ -1,5 +1,8 @@
 # Artefatos de build do devkitPro
 /build/
+/build-reader-monitor/
+/build-release-*/
+/Meruem-test.nro
 *.elf
 *.nacp
 *.map

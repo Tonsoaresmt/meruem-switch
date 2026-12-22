@@ -157,7 +157,7 @@ long net_download_file_timeout(const char *url, const char *bearer,
     f = fopen(path, "wb");
     if (!f) {
         if (err) *err = "fopen falhou";
-        return -1;
+        return -(long)CURLE_WRITE_ERROR;
     }
 
     curl = curl_easy_init();
@@ -195,7 +195,10 @@ long net_download_file_timeout(const char *url, const char *bearer,
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
-    fclose(f);
+    if (fclose(f) != 0 && code == 200) {
+        if (err) *err = "fclose falhou";
+        code = -(long)CURLE_WRITE_ERROR;
+    }
 
     if (code != 200) remove(path);
     return code;
