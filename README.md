@@ -140,6 +140,7 @@ uma pasta local em Conta.
 Catalogo:
 
 - `A`: abrir obra/capitulo;
+- Arraste a grade ou lista para rolar; segure o direcional para percorrer o acervo;
 - `X`: alternar entre capas e lista; quando ha busca ativa, limpa a busca;
 - `Y`: trocar area;
 - `L/R`: pagina anterior/proxima;
@@ -150,12 +151,25 @@ Leitor:
 - `A` ou toque na direita: proxima pagina;
 - toque na esquerda: pagina anterior;
 - `L/R`: trocar pagina;
+- `-` ou toque em **Pagina** no topo: ir direto a uma pagina ou salvar, abrir
+  e remover um marcador por capitulo/livro. O marcador fica no SD, separado
+  do progresso de leitura e dos downloads;
 - pinca com dois dedos: zoom;
 - arrastar com um dedo: mover imagem quando esta com zoom;
 - `B`: voltar;
 - `Y`: em PDF/EPUB, alterna tamanho do texto/zoom;
 - `X`: em PDF/EPUB, alterna modo noturno/claro;
 - `ZL/ZR`: girar tela.
+
+Na tela da obra, `R` ou o botao de atalho comeca, retoma ou abre o proximo
+item nao lido. Use Esquerda ou toque no filtro para ver **Em andamento**,
+**Nao lidos** ou **Baixados**. Nas tiras altas, continue arrastando para ler
+a proxima tira assim que ela estiver pronta.
+
+Downloads de mangas e HQs seguem em segundo plano. Em **Baixados**, use
+`R` ou toque para pausar/retomar e veja o espaco livre no SD. A fila e da
+sessao; ao reabrir, solicite o download novamente para completar o que falta.
+PDF/EPUB continuam sendo baixados ao abrir.
 
 ## Atualizacoes
 

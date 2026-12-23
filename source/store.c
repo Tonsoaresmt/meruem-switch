@@ -28,16 +28,34 @@
 #define FITM_F   DIR_APP "/fit_modes.json"
 #define CONTINUE_DIR DIR_APP "/continue_hidden"
 #define CONTINUE_MARKER_CAP (sizeof(CONTINUE_DIR) + 2 * 95 + 1)
+#define BOOKMARK_DIR DIR_APP "/bookmarks"
 
 static cJSON *g_prog = NULL;
+static int g_progress_dirty;
 static cJSON *g_offser = NULL;   // { seriesId: estado offline 0/1/2 }
 static cJSON *g_fitm = NULL;     // { seriesId: modo de ajuste 0=Auto 1=Conter 2=Largura }
 static char g_continue_restored[96];
+
+static int replace_staged_file(const char *path, const char *tmp, const char *bak) {
+    if (rename(tmp, path) == 0) {
+        remove(bak);
+        return 1;
+    }
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) return 0;
+    // FAT implementations may refuse to rename over an existing file.
+    if (remove(bak) != 0 && errno != ENOENT) return 0;
+    if (rename(path, bak) != 0) return 0;
+    if (rename(tmp, path) != 0) { rename(bak, path); return 0; }
+    remove(bak);
+    return 1;
+}
 
 void store_init(void) {
     mkdir(DIR_BASE, 0777);
     mkdir(DIR_APP, 0777);
     FILE *f = fopen(PROG_F, "rb");
+    if (!f) f = fopen(PROG_F ".bak", "rb");
     if (f) {
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         if (n > 0 && n < 8 * 1024 * 1024) {
@@ -349,11 +367,17 @@ void store_save_doc_night(int enabled) {
 }
 
 void store_flush(void) {
-    if (!g_prog) return;
+    if (!g_prog || !g_progress_dirty) return;
     char *s = cJSON_PrintUnformatted(g_prog);
     if (!s) return;
-    FILE *f = fopen(PROG_F, "wb");
-    if (f) { fwrite(s, 1, strlen(s), f); fclose(f); }
+    FILE *f = fopen(PROG_F ".tmp", "wb");
+    if (f) {
+        size_t n = strlen(s);
+        int written = n < 8u * 1024u * 1024u && fwrite(s, 1, n, f) == n;
+        if (fclose(f) == 0 && written &&
+            replace_staged_file(PROG_F, PROG_F ".tmp", PROG_F ".bak")) g_progress_dirty = 0;
+        else remove(PROG_F ".tmp");
+    }
     free(s);
 }
 
@@ -365,6 +389,22 @@ int store_get_progress(const char *bookId) {
     cJSON *p = cJSON_GetObjectItemCaseSensitive(it, "p");
     int v = cJSON_IsNumber(p) ? p->valueint : 1;
     return v >= 1 ? v : 1;
+}
+
+int store_get_verified_page(const char *bookId, int *pages, double *touched) {
+    if (pages) *pages = 0;
+    if (touched) *touched = 0;
+    if (!g_prog || !bookId || !bookId[0]) return 0;
+    cJSON *it = cJSON_GetObjectItemCaseSensitive(g_prog, bookId);
+    if (cJSON_IsNumber(it)) return it->valueint > 1 ? it->valueint : 0;
+    cJSON *p = cJSON_GetObjectItemCaseSensitive(it, "pg");
+    cJSON *ts = cJSON_GetObjectItemCaseSensitive(it, "ts");
+    cJSON *shown = cJSON_GetObjectItemCaseSensitive(it, "shown");
+    if (pages && cJSON_IsNumber(p)) *pages = p->valueint;
+    if (touched && cJSON_IsNumber(ts)) *touched = ts->valuedouble;
+    if (cJSON_IsNumber(shown)) return shown->valueint;
+    p = cJSON_GetObjectItemCaseSensitive(it, "p");
+    return cJSON_IsNumber(p) && p->valueint > 1 ? p->valueint : 0;
 }
 
 int store_get_doc_scale(const char *bookId, int fallback) {
@@ -387,20 +427,61 @@ static void jset_num(cJSON *o, const char *k, double v) {
     else cJSON_AddNumberToObject(o, k, v);
 }
 static void jset_str(cJSON *o, const char *k, const char *v) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(o, k);
+    if (cJSON_IsString(item) && item->valuestring && !strcmp(item->valuestring, v ? v : "")) return;
     cJSON_DeleteItemFromObjectCaseSensitive(o, k);
     cJSON_AddStringToObject(o, k, v ? v : "");
+}
+
+void store_mark_page_shown(const char *bookId, int page, int pages) {
+    if (!g_prog || !bookId || page < 1 || pages < page) return;
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(g_prog, bookId);
+    if (!cJSON_IsObject(item)) return;
+    store_mark_reading_started(bookId);
+    if (page > store_get_verified_page(bookId, NULL, NULL)) {
+        jset_num(item, "shown", page);
+        g_progress_dirty = 1;
+    }
+}
+
+void store_mark_reading_started(const char *bookId) {
+    if (!g_prog || !bookId || !*bookId) return;
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(g_prog, bookId);
+    if (!cJSON_IsObject(item)) return;
+    if (cJSON_GetObjectItemCaseSensitive(item, "downloadOnly")) {
+        cJSON_DeleteItemFromObjectCaseSensitive(item, "downloadOnly");
+        g_progress_dirty = 1;
+    }
+    if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "started"))) {
+        cJSON_DeleteItemFromObjectCaseSensitive(item, "started");
+        if (cJSON_AddBoolToObject(item, "started", 1)) g_progress_dirty = 1;
+    }
+}
+
+int store_has_started_reading(const char *bookId) {
+    const cJSON *item = g_prog && bookId && *bookId ? cJSON_GetObjectItemCaseSensitive(g_prog,bookId) : NULL;
+    return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item,"started"));
 }
 
 void store_record(const char *bookId, int page, const char *seriesId,
                   const char *seriesTitle, const char *chapLabel,
                   const char *pageBase, const char *seriesCover, int pages) {
     if (!g_prog || !bookId || !bookId[0]) return;
+    int oldPages = 0;
+    int shown = store_get_verified_page(bookId, &oldPages, NULL);
     cJSON *it = cJSON_GetObjectItemCaseSensitive(g_prog, bookId);
     if (!it || !cJSON_IsObject(it)) {
-        if (it) cJSON_DeleteItemFromObjectCaseSensitive(g_prog, bookId);  // descarta formato antigo
-        it = cJSON_CreateObject();
-        cJSON_AddItemToObject(g_prog, bookId, it);
+        cJSON *entry = cJSON_CreateObject();
+        if (!entry) return;
+        int installed = it ? cJSON_ReplaceItemInObjectCaseSensitive(g_prog,bookId,entry) :
+                             cJSON_AddItemToObject(g_prog,bookId,entry);
+        if (!installed) { cJSON_Delete(entry); return; }
+        it = entry;
     }
+    if (oldPages > 0 && oldPages != pages && pageBase && !strncmp(pageBase, "doc:", 4)) {
+        shown = shown >= oldPages ? pages : (int)((double)shown * pages / oldPages);
+    }
+    jset_num(it, "shown", shown);
     jset_num(it, "p", page);
     jset_str(it, "sid", seriesId);
     jset_str(it, "st", seriesTitle);
@@ -409,7 +490,15 @@ void store_record(const char *bookId, int page, const char *seriesId,
     jset_str(it, "cv", seriesCover);
     jset_num(it, "pg", pages);
     jset_num(it, "ts", (double)time(NULL));
-    store_flush();
+    g_progress_dirty = 1;
+}
+
+void store_register_download(const char *bookId, const char *seriesId, const char *seriesTitle,
+                             const char *chapLabel, const char *pageBase, const char *cover, int pages) {
+    if (!g_prog || !bookId || !*bookId || cJSON_GetObjectItemCaseSensitive(g_prog, bookId)) return;
+    store_record(bookId, 1, seriesId, seriesTitle, chapLabel, pageBase, cover, pages);
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(g_prog, bookId);
+    if (item) jset_num(item, "downloadOnly", 1);
 }
 
 void store_set_doc_scale(const char *bookId, int scale) {
@@ -424,22 +513,24 @@ void store_set_doc_scale(const char *bookId, int scale) {
     }
     jset_num(it, "ds", scale);
     jset_num(it, "ts", (double)time(NULL));
+    g_progress_dirty = 1;
     store_flush();
 }
 
-typedef struct { char id[96]; double ts; } RecentEnt;
 static int recent_cmp(const void *a, const void *b) {
-    double ta = ((const RecentEnt *)a)->ts, tb = ((const RecentEnt *)b)->ts;
+    double ta = ((const StoreRecent *)a)->ts, tb = ((const StoreRecent *)b)->ts;
     return (tb > ta) - (tb < ta);  // decrescente
 }
 
-static int continue_marker(const char *bookId, char path[CONTINUE_MARKER_CAP]) {
+static int book_marker(const char *directory, const char *bookId, char *path, size_t cap) {
     static const char hex[] = "0123456789abcdef";
     if (!bookId || !bookId[0]) return 0;
     size_t len = strlen(bookId);
-    if (len > 95) return 0;
-    memcpy(path, CONTINUE_DIR "/", sizeof(CONTINUE_DIR));
-    char *name = path + sizeof(CONTINUE_DIR);
+    size_t prefix = strlen(directory);
+    if (len > 95 || cap < prefix + 1 + len * 2 + 1) return 0;
+    memcpy(path, directory, prefix);
+    path[prefix] = '/';
+    char *name = path + prefix + 1;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)bookId[i];
         name[i * 2] = hex[c >> 4];
@@ -451,7 +542,7 @@ static int continue_marker(const char *bookId, char path[CONTINUE_MARKER_CAP]) {
 
 int store_continue_hide(const char *bookId) {
     char marker[CONTINUE_MARKER_CAP];
-    if (!continue_marker(bookId, marker) ||
+    if (!book_marker(CONTINUE_DIR, bookId, marker, sizeof(marker)) ||
         !cJSON_GetObjectItemCaseSensitive(g_prog, bookId)) return 0;
     mkdir(CONTINUE_DIR, 0777);
     FILE *f = fopen(marker, "ab");
@@ -462,21 +553,23 @@ int store_continue_hide(const char *bookId) {
 
 void store_continue_restore(const char *bookId) {
     char marker[CONTINUE_MARKER_CAP];
-    if (continue_marker(bookId, marker) && strcmp(bookId, g_continue_restored) != 0 &&
+    if (book_marker(CONTINUE_DIR, bookId, marker, sizeof(marker)) && strcmp(bookId, g_continue_restored) != 0 &&
         (remove(marker) == 0 || errno == ENOENT)) {
         snprintf(g_continue_restored, sizeof(g_continue_restored), "%s", bookId);
     }
 }
 
-static int recent_ids(char ids[][96], int max, int visibleOnly) {
-    if (!g_prog || max <= 0) return 0;
+StoreRecent *store_recent_snapshot(int *count, int visibleOnly) {
+    *count = 0;
+    if (!g_prog) return NULL;
     int cnt = cJSON_GetArraySize(g_prog);
-    if (cnt <= 0) return 0;
-    RecentEnt *arr = (RecentEnt *)malloc(sizeof(RecentEnt) * cnt);
-    if (!arr) return 0;
+    if (cnt <= 0) return NULL;
+    StoreRecent *arr = malloc(sizeof(*arr) * (size_t)cnt);
+    if (!arr) return NULL;
     int k = 0;
     for (cJSON *ch = g_prog->child; ch; ch = ch->next) {
         if (!ch->string) continue;
+        if (visibleOnly && cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(ch, "downloadOnly"))) continue;
         double ts = 0;
         if (cJSON_IsObject(ch)) {
             cJSON *t = cJSON_GetObjectItemCaseSensitive(ch, "ts");
@@ -486,13 +579,21 @@ static int recent_ids(char ids[][96], int max, int visibleOnly) {
         arr[k].ts = ts;
         k++;
     }
-    qsort(arr, k, sizeof(RecentEnt), recent_cmp);
+    qsort(arr, k, sizeof(*arr), recent_cmp);
+    *count = k;
+    return arr;
+}
+
+static int recent_ids(char ids[][96], int max, int visibleOnly) {
+    if (max <= 0) return 0;
+    int k;
+    StoreRecent *arr = store_recent_snapshot(&k, visibleOnly);
     int out = 0;
     struct stat st;
     int checkHidden = visibleOnly && stat(CONTINUE_DIR, &st) == 0 && S_ISDIR(st.st_mode);
     for (int i = 0; i < k && out < max; i++) {
         char marker[CONTINUE_MARKER_CAP];
-        if (checkHidden && continue_marker(arr[i].id, marker) && stat(marker, &st) == 0) continue;
+        if (checkHidden && book_marker(CONTINUE_DIR, arr[i].id, marker, sizeof(marker)) && stat(marker, &st) == 0) continue;
         snprintf(ids[out++], 96, "%s", arr[i].id);
     }
     free(arr);
@@ -505,6 +606,45 @@ int store_recent(char ids[][96], int max) {
 
 int store_continue_recent(char ids[][96], int max) {
     return recent_ids(ids, max, 1);
+}
+
+int store_get_bookmark(const char *bookId, int *pages) {
+    char path[sizeof(BOOKMARK_DIR) + 192], bak[sizeof(path) + 4];
+    if (pages) *pages = 0;
+    if (!book_marker(BOOKMARK_DIR, bookId, path, sizeof(path))) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f && errno == ENOENT) {
+        snprintf(bak, sizeof(bak), "%s.bak", path);
+        f = fopen(bak, "rb");
+    }
+    if (!f) return 0;
+    char data[40] = {0}, extra;
+    size_t n = fread(data, 1, sizeof(data)-1, f);
+    fclose(f);
+    long page = 0, count = 0;
+    if (n == sizeof(data)-1 || sscanf(data, "%9ld %9ld %c", &page, &count, &extra) != 2 ||
+        page < 1 || count < page) return 0;
+    if (pages) *pages = (int)count;
+    return (int)page;
+}
+
+int store_set_bookmark(const char *bookId, int page, int pages) {
+    char path[sizeof(BOOKMARK_DIR) + 192], temp[sizeof(path)+4], bak[sizeof(path)+4];
+    if (!book_marker(BOOKMARK_DIR, bookId, path, sizeof(path))) return 0;
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    if (!page) {
+        if (remove(bak) != 0 && errno != ENOENT) return 0;
+        return remove(path) == 0 || errno == ENOENT;
+    }
+    if (page < 1 || pages < page || pages > 999999999) return 0;
+    mkdir(BOOKMARK_DIR, 0777);
+    snprintf(temp, sizeof(temp), "%s.tmp", path);
+    FILE *f = fopen(temp, "wb");
+    if (!f) return 0;
+    int written = fprintf(f, "%d %d\n", page, pages) > 0;
+    if (fclose(f) == 0 && written && replace_staged_file(path, temp, bak)) return 1;
+    remove(temp);
+    return 0;
 }
 
 int store_entry(const char *bookId,

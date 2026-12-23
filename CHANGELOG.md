@@ -3,6 +3,16 @@
 Versoes publicadas do Meruem Switch. Todas as releases (com o `Meruem.nro`)
 ficam em: <https://github.com/Tonsoaresmt/meruem-switch/releases>
 
+## v0.19.6
+- Atalho Continuar na tela da obra: comece, retome ou abra o proximo capitulo
+  nao lido pelo toque ou com `R`.
+- Filtros Em andamento, Nao lidos e Baixados na lista de capitulos e livros.
+- Fila de downloads de mangas e HQs em segundo plano, com pausa, retomada e
+  espaco livre no SD. As paginas validas sao reaproveitadas.
+- Rolagem continua entre tiras de webtoon quando a proxima ja foi carregada.
+- Catalogo mais responsivo, capas com prioridade e melhor recuperacao de
+  falhas de conexao e armazenamento.
+
 ## v0.19.5
 - Em Continuar lendo, toque em Remover ou selecione o item e aperte `-`.
 - A remocao afeta so a lista. O progresso e os downloads continuam salvos.

@@ -46,6 +46,12 @@ void store_clear_series_offline_all(void);
 
 // pagina salva de um capitulo (>=1) ou 1 se nao houver.
 int  store_get_progress(const char *bookId);
+int store_get_verified_page(const char *bookId, int *pages, double *touched);
+void store_mark_page_shown(const char *bookId, int page, int pages);
+void store_mark_reading_started(const char *bookId);
+int store_has_started_reading(const char *bookId);
+void store_register_download(const char *bookId, const char *seriesId, const char *seriesTitle,
+                             const char *chapLabel, const char *pageBase, const char *cover, int pages);
 
 // Preferencia visual de livros/PDF/EPUB por item. fallback normalmente = M.
 int  store_get_doc_scale(const char *bookId, int fallback);
@@ -59,11 +65,18 @@ void store_record(const char *bookId, int page, const char *seriesId,
 // preenche ids[] com ate `max` capitulos lidos recentemente (mais recente 1o).
 // Retorna a quantidade.
 int  store_recent(char ids[][96], int max);
+// Snapshot in history order. Free the returned array; count is zero on failure.
+typedef struct { char id[96]; double ts; } StoreRecent;
+StoreRecent *store_recent_snapshot(int *count, int only_visible);
 
 // Oculta apenas da lista Continuar lendo; o historico e os downloads ficam.
 int  store_continue_hide(const char *bookId);
 void store_continue_restore(const char *bookId);
 int  store_continue_recent(char ids[][96], int max);
+
+// Um marcador independente do progresso por capitulo/livro; pagina 0 apaga.
+int store_get_bookmark(const char *bookId, int *pages);
+int store_set_bookmark(const char *bookId, int page, int pages);
 
 // le os campos salvos de um capitulo. Retorna 1 se existe.
 int  store_entry(const char *bookId,

@@ -1,0 +1,9 @@
+Atalho Continuar, filtros, fila de downloads e rolagem continua nos webtoons.
+
+- Continue direto da tela da obra: toque no atalho ou aperte R para comecar, retomar ou abrir o proximo capitulo nao lido.
+- Filtre capitulos e livros por Em andamento, Nao lidos ou Baixados.
+- Baixe mangas e HQs em segundo plano. Em Baixados, acompanhe, pause ou retome e veja o espaco livre no SD. Ao reabrir o app, solicite o download novamente para completar so o que falta.
+- Arraste para continuar na proxima tira de webtoon quando ela estiver pronta. Mangas comuns, PDF e EPUB mantem seus controles.
+- Catalogo mais responsivo, carregamento de capas com prioridade e melhor recuperacao de falhas de rede e SD.
+
+A compilacao e os testes automatizados passaram no PC. A validacao de toque, Wi-Fi e SD no Switch fisico ainda esta pendente.

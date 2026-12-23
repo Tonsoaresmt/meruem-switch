@@ -13,6 +13,11 @@ void membuf_free(struct membuf *m);
 int  net_init(void);
 void net_exit(void);
 
+// GET limitado e cancelavel. O callback retorna diferente de zero para abortar.
+long net_get_bounded(const char *url, const char *bearer, struct membuf *out,
+                     size_t limit, long connect_timeout, long total_timeout,
+                     int (*cancel)(void *), void *userdata);
+
 // Faz uma requisicao HTTP.
 //   url    : URL completa (https://...)
 //   method : "GET" ou "POST"

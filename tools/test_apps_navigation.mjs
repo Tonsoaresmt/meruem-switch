@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 
 const source = readFileSync('source/main.c', 'utf8');
 function extract(name) {
-  const start = source.indexOf('static ', source.lastIndexOf('\n', source.indexOf(` ${name}(`)));
-  assert(start >= 0, name);
-  const open = source.indexOf('{', start);
+  const definition = new RegExp(`^static [^;{\\n]+\\b${name}\\([^;{}]*\\)\\s*\\{`, 'm').exec(source);
+  assert(definition, name);
+  const start = definition.index;
+  const open = start + definition[0].length - 1;
   let depth = 0, quote = '', comment = '';
   for (let i = open; i < source.length; i++) {
     const c = source[i], next = source[i + 1];
